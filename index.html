@@ -242,6 +242,34 @@ h1 .pastille, h2 .pastille { margin-right: 8px; }
 .tirage-qui { display: flex; align-items: center; gap: 12px; font-size: 1.2rem; margin: 12px 0; }
 .tirage-mot { color: var(--doux); font-style: italic; }
 .tirage.vu { border-color: var(--trait); }
+/* Couleur de l'occasion du tirage (reprise de La Casquette d'origine) */
+.tirage { --occ: var(--or); --occ-pale: var(--or-pale); border-color: var(--occ); }
+.tirage .tirage-tete, .tirage.vu .tirage-tete { color: var(--occ); }
+.tirage.vu { border-color: var(--occ); border-left-width: 6px; }
+.tirage .btn.large { background: var(--occ); }
+.tirage-fin { color: var(--doux); font-size: .92rem; margin: 0 0 12px; }
+.occ-noel      { --occ: #1F4D3A; --occ-pale: #E3EFE8; }
+.occ-stnicolas { --occ: #7A1F2B; --occ-pale: #F6E3E6; }
+.occ-collegues { --occ: #1D5C63; --occ-pale: #E0EEEF; }
+.occ-anniv     { --occ: #5B2A6E; --occ-pale: #EFE4F3; }
+.occ-autre     { --occ: #24406B; --occ-pale: #E3E9F3; }
+@media (prefers-color-scheme: dark) {
+  .occ-noel      { --occ: #7CC29D; --occ-pale: #223229; }
+  .occ-stnicolas { --occ: #E0566F; --occ-pale: #3E2328; }
+  .occ-collegues { --occ: #6FC0C7; --occ-pale: #1F3335; }
+  .occ-anniv     { --occ: #C79BDB; --occ-pale: #33263A; }
+  .occ-autre     { --occ: #8FB0E3; --occ-pale: #232C3B; }
+  .tirage .btn.large { color: #1c1716; }
+}
+.occasions { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 140px), 1fr)); gap: 8px; margin-bottom: 4px; }
+.occasion {
+  border: 2px solid var(--trait); background: var(--fond); border-radius: 14px; padding: 12px 6px; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; gap: 4px; font-weight: 600; text-align: center; line-height: 1.2;
+}
+.occasion .em { font-size: 30px; line-height: 1.1; }
+.occasion[aria-pressed="true"] { border-color: var(--occ); background: var(--occ); color: #fff; }
+@media (prefers-color-scheme: dark) { .occasion[aria-pressed="true"] { color: #1c1716; } }
+.lancer-tirage { background: var(--or-pale); border-color: var(--or); font-weight: 600; }
 .case { display: flex; align-items: center; gap: 10px; font-weight: 500; margin: 0; padding: 8px 0; cursor: pointer; }
 .case input { width: 20px; height: 20px; accent-color: var(--ruban); }
 details.exclu { background: var(--carte); border: 1px solid var(--trait); border-radius: 12px; padding: 10px 14px; margin-bottom: 8px; }
@@ -357,6 +385,7 @@ let etat = lireEtat();
 let moi = etat.groupes[etat.actif] || null;   // le groupe affiché : { g, m, j, admin?, nom? }
 let donnees = null;      // dernière réponse de « liste »
 let vue = 'moi';         // 'moi', 'offrir', 'reglages' ou l'alias d'une personne
+let retourTirage = 'reglages';   // d'où on a ouvert « Nouveau tirage »
 let edition = null;      // id de l'envie en cours de modification, ou 'nouvelle'
 
 /* ---------- Petits outils ---------- */
@@ -726,6 +755,10 @@ function rendre() {
 function vueMaListe(envies, seule) {
   const bloc = el('div');
   cartesTirage().forEach(c => bloc.append(c));
+  if (moi && moi.admin && donnees.admin && !(donnees.tirages_gestion || []).length) {
+    bloc.append(el('button', { class: 'bandeau lancer-tirage', onclick: () => { retourTirage = 'moi'; vue = 'tirage'; rendre(); window.scrollTo(0, 0); } },
+      '🎩 Tirage au sort : la casquette désigne à qui chacun offre. Lancer un tirage'));
+  }
   const moiP = donnees.personnes.find(p => p.moi);
   if (moiP && !moiP.animal) {
     bloc.append(el('button', { class: 'bandeau', style: 'border-color:var(--ruban);background:var(--ruban-pale)', onclick: () => { vue = 'animal'; rendre(); } },
@@ -1078,19 +1111,45 @@ function tiresParMoi() {
   return new Set((donnees && donnees.tirages || []).filter(t => t.p && dejaVu(t.id)).map(t => t.p));
 }
 
+/* Les occasions de La Casquette d'origine. Le serveur ne garde que le nom du tirage :
+   l'occasion se retrouve à partir de ce nom (« Noël 2026 », « Saint-Nicolas 2026 »…). */
+const NNBSP = '\u202f';
+const OCCASIONS = {
+  noel:      { label: 'Noël', emoji: '🎄', titre: a => 'Noël ' + a,
+               phrase: 'Tu offres un cadeau à', sous: 'La casquette a parlé, le père Noël compte sur toi.', fin: 'Garde le secret jusqu’à Noël' + NNBSP + '!' },
+  stnicolas: { label: 'Saint-Nicolas', emoji: '🌟', titre: a => 'Saint-Nicolas ' + a,
+               phrase: 'Cette année, tu gâtes', sous: 'Saint Nicolas a besoin de renfort.', fin: 'Motus jusqu’au 6 décembre' + NNBSP + '!' },
+  collegues: { label: 'Entre collègues', emoji: '☕', titre: a => 'Échange entre collègues ' + a,
+               phrase: 'Tu offres un cadeau à', sous: 'Le tirage de l’équipe.', fin: 'Pas un mot près de la machine à café' + NNBSP + '!' },
+  anniv:     { label: 'Anniversaires de l’année', emoji: '🎂', titre: a => 'Anniversaires ' + a,
+               phrase: 'Cette année, tu fêtes l’anniversaire de', sous: 'Chacun veille sur l’anniversaire d’un autre.', fin: 'Note bien la date dans ton agenda' + NNBSP + '!' },
+  autre:     { label: 'Autre occasion', emoji: '🎉', titre: a => 'Échange de cadeaux ' + a,
+               phrase: 'Tu offres un cadeau à', sous: 'La casquette a parlé.', fin: 'Garde le secret' + NNBSP + '!' },
+};
+function occasionDe(nom) {
+  const n = String(nom || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if (/noel|santa|christmas/.test(n)) return 'noel';
+  if (/nicolas/.test(n)) return 'stnicolas';
+  if (/collegue|bureau|boulot|travail|equipe/.test(n)) return 'collegues';
+  if (/anniv/.test(n)) return 'anniv';
+  return 'autre';
+}
+
 function cartesTirage() {
   return (donnees.tirages || []).map(t => {
     const p = donnees.personnes.find(x => x.p === t.p);
+    const code = occasionDe(t.nom), occ = OCCASIONS[code];
     if (!dejaVu(t.id)) {
-      return el('div', { class: 'tirage' },
-        el('div', { class: 'tirage-tete' }, '🎩 Tirage au sort', el('span', {}, t.nom)),
-        el('p', {}, 'La casquette a choisi à qui tu offres. Personne d\'autre que toi ne le saura.'),
+      return el('div', { class: 'tirage occ-' + code },
+        el('div', { class: 'tirage-tete' }, occ.emoji + ' Tirage au sort', el('span', {}, t.nom)),
+        el('p', {}, occ.sous + ' Personne d\'autre que toi ne saura à qui tu offres.'),
         el('button', { class: 'btn large', onclick: () => decouvrir(t) }, 'Découvrir à qui j\'offre'));
     }
-    return el('div', { class: 'tirage vu' },
-      el('div', { class: 'tirage-tete' }, '🎩 ' + t.nom),
-      p ? el('div', { class: 'tirage-qui' }, pastille(p.animal, p.prenom, 46), el('span', {}, 'Tu offres à ', el('strong', {}, p.prenom)))
+    return el('div', { class: 'tirage vu occ-' + code },
+      el('div', { class: 'tirage-tete' }, occ.emoji + ' ' + t.nom),
+      p ? el('div', { class: 'tirage-qui' }, pastille(p.animal, p.prenom, 46), el('span', {}, occ.phrase + ' ', el('strong', {}, p.prenom)))
         : el('div', { class: 'tirage-qui' }, el('span', {}, t.prenom + ', à qui tu devais offrir, a quitté le groupe.')),
+      p ? el('p', { class: 'tirage-fin' }, occ.fin) : null,
       t.mot ? el('p', { class: 'tirage-mot' }, '« ' + t.mot + ' »') : null,
       p ? el('button', { class: 'btn second', onclick: () => { vue = p.p; rendre(); window.scrollTo(0, 0); } }, 'Voir les envies de ' + p.prenom) : null);
   });
@@ -1115,7 +1174,7 @@ function blocTirages() {
     liste.map(t => el('div', { class: 'membre' },
       el('div', { style: 'flex:1' }, t.nom, el('div', { class: 'discret' }, t.nb + ' personnes · ' + new Date(t.cree.replace(' ', 'T')).toLocaleDateString('fr-BE'))),
       el('button', { class: 'btn lien', onclick: () => annulerTirage(t) }, 'Annuler'))),
-    el('div', { class: 'rangee' }, el('button', { class: 'btn', onclick: () => { vue = 'tirage'; rendre(); window.scrollTo(0, 0); } }, 'Nouveau tirage')));
+    el('div', { class: 'rangee' }, el('button', { class: 'btn', onclick: () => { retourTirage = 'reglages'; vue = 'tirage'; rendre(); window.scrollTo(0, 0); } }, 'Nouveau tirage')));
 }
 
 async function annulerTirage(t) {
@@ -1127,9 +1186,21 @@ async function annulerTirage(t) {
 function vueNouveauTirage() {
   const membres = donnees.personnes;
   const annee = new Date().getFullYear();
-  const nom = el('input', { type: 'text', maxlength: 40, list: 'occasions', value: 'Noël ' + annee });
-  const occasions = el('datalist', { id: 'occasions' },
-    ['Noël ' + annee, 'Saint-Nicolas ' + annee, 'Fête des mères', 'Fête des pères', 'Anniversaire de '].map(o => el('option', { value: o })));
+  const nom = el('input', { type: 'text', maxlength: 40, value: OCCASIONS.noel.titre(annee) });
+  const titresAuto = Object.values(OCCASIONS).map(o => o.titre(annee));
+  let choix = 'noel';
+  const occasions = el('div', { class: 'occasions', role: 'group', 'aria-label': 'Occasion' });
+  function rendreOccasions() {
+    occasions.replaceChildren(...Object.entries(OCCASIONS).map(([code, o]) => el('button', {
+      type: 'button', class: 'occasion occ-' + code, 'aria-pressed': code === choix ? 'true' : 'false',
+      onclick: () => {
+        if (code === choix) return;
+        // On ne remplace le nom que s'il n'a pas été personnalisé.
+        if (!nom.value.trim() || titresAuto.includes(nom.value.trim())) nom.value = o.titre(annee);
+        choix = code; rendreOccasions();
+      } }, el('span', { class: 'em', 'aria-hidden': 'true' }, o.emoji), o.label)));
+  }
+  rendreOccasions();
   const mot = el('textarea', { maxlength: 200, placeholder: 'Ex. : budget 30 €, cadeaux le 24 au soir' });
   const coches = new Map();
   const exclus = new Map();   // donneur → Set des receveurs exclus
@@ -1179,14 +1250,15 @@ function vueNouveauTirage() {
     el('h1', {}, 'Nouveau tirage'),
     el('p', { class: 'chapo' }, 'La casquette tire au sort à qui chaque personne offre. Personne ne peut tomber sur son propre nom, et personne, pas même toi, ne verra les paires.'),
     el('div', { class: 'form' },
-      el('label', {}, 'Nom du tirage'), nom, occasions,
+      el('label', {}, 'L\'occasion'), occasions,
+      el('label', {}, 'Nom du tirage'), nom,
       el('label', {}, 'Un mot pour tout le monde ', el('span', { class: 'opt' }, '(facultatif)')), mot),
     el('h2', {}, 'Qui participe ?'), el('div', { class: 'form' }, listeP),
     el('h2', {}, 'Exclusions'),
     el('p', { class: 'discret', style: 'margin-bottom:8px' }, 'Ouvre un prénom pour dire à qui cette personne ne peut pas offrir (par exemple son ou sa partenaire). Une exclusion ne vaut que dans un sens : si Léa ne peut pas offrir à Zoé, Zoé peut quand même offrir à Léa.'),
     zoneEx, erreurZone,
     el('div', { style: 'margin-top:18px' }, btn),
-    el('button', { class: 'btn lien retour', onclick: () => { vue = 'reglages'; rendre(); } }, '← Retour'));
+    el('button', { class: 'btn lien retour', onclick: () => { vue = retourTirage; rendre(); window.scrollTo(0, 0); } }, '← Retour'));
 }
 
 /* Réglages */
