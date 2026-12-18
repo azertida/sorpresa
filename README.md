@@ -23,6 +23,28 @@ aucune information de réservation n'est envoyée à son téléphone.
 Si une envie déjà réservée est retirée, la personne qui l'avait réservée en est prévenue.
 Rien ne s'efface tout seul.
 
+## Chiffrement de bout en bout (décembre 2026)
+
+Après l'intrusion chez l'hébergeur (15-16 décembre 2026), les groupes sont **protégés** :
+le serveur ne reçoit plus que des contenus chiffrés par les téléphones, qu'il ne peut pas lire.
+
+- **Clé du groupe** (AES-GCM 256 bits) : dans le lien d'invitation, après le `#` (`k=…`),
+  partie que le navigateur n'envoie jamais au serveur. Elle chiffre le nom du groupe, les prénoms,
+  les envies (titre, précision, lien) et les tirages (nom, mot).
+- **Clé personnelle** : tirée (HKDF) du jeton du téléphone, que le serveur ne connaît pas.
+  Elle chiffre les notes privées et le suivi des réservations (prix, acheté).
+- **Ce que le serveur voit encore** : des identifiants tirés au hasard, qui possède et qui réserve quoi,
+  les dates, les animaux et la taille des données chiffrées. Il applique les mêmes règles qu'avant.
+- Le **lien de secours** contient aussi la clé de chaque groupe.
+- Un **groupe ancien** (en clair) est protégé automatiquement quand la personne qui le gère ouvre l'appli :
+  son téléphone chiffre tout ce qu'il voit et le serveur remplace tout d'un coup (action `chiffrer`).
+  Chaque membre chiffre ensuite ses notes et son suivi à sa prochaine ouverture (action `proteger_prive`).
+  Les autres membres doivent recevoir le nouveau lien d'invitation (l'ancien n'a pas la clé) ;
+  ils retrouvent tout sans se réinscrire. Une envie déjà retirée, réservée par quelqu'un d'autre que la gestion,
+  est effacée à la conversion.
+- « Changer le lien » ferme la porte aux nouveaux venus mais **garde la même clé**.
+- Qui perd à la fois son lien et la mémoire de son téléphone perd l'accès.
+
 ## Mise en ligne
 
 1. Créer le dépôt `azertida/sorpresa` et y déposer tous les fichiers.

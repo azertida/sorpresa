@@ -415,7 +415,144 @@ function toast(msg) {
   minuteur = setTimeout(() => t.classList.remove('visible'), 2600);
 }
 
+/* ---------- Chiffrement de bout en bout ----------
+   Dans un groupe protégé, le serveur ne reçoit que des contenus chiffrés (« c1.… »).
+   - Clé du groupe : AES-GCM 256 bits, dans le lien après le # (« k= »), jamais envoyée au serveur.
+   - Clé personnelle : tirée (HKDF) du jeton de ce téléphone, que le serveur ne connaît pas ;
+     elle protège les notes privées et le suivi des réservations (prix, acheté).
+   Le serveur garde la charpente (identifiants, qui possède et qui réserve quoi, dates, animaux). */
+const ENC = new TextEncoder(), DEC = new TextDecoder();
+const RE_CLE = /^[A-Za-z0-9_-]{43}$/;
+function versB64u(octets) {
+  let s = '';
+  for (const o of octets) s += String.fromCharCode(o);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function depuisB64u(t) {
+  const s = atob(t.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((t.length + 3) % 4));
+  return Uint8Array.from(s, c => c.charCodeAt(0));
+}
+function nouvelleCle() { return versB64u(crypto.getRandomValues(new Uint8Array(32))); }
+
+const clesEnMemoire = new Map();
+function cleGroupe(k) {
+  if (!clesEnMemoire.has('g' + k)) clesEnMemoire.set('g' + k,
+    crypto.subtle.importKey('raw', depuisB64u(k), 'AES-GCM', false, ['encrypt', 'decrypt']));
+  return clesEnMemoire.get('g' + k);
+}
+function clePerso(j) {
+  if (!clesEnMemoire.has('p' + j)) clesEnMemoire.set('p' + j, (async () => {
+    const brut = Uint8Array.from(j.match(/../g).map(h => parseInt(h, 16)));
+    const base = await crypto.subtle.importKey('raw', brut, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: ENC.encode('la-casquette'), info: ENC.encode('notes-et-suivi') },
+      base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  })());
+  return clesEnMemoire.get('p' + j);
+}
+
+/* Un texte vide reste vide : le serveur sait seulement qu'un champ facultatif n'est pas rempli. */
+async function chiffrer(texte, cle) {
+  const t = String(texte ?? '');
+  if (t === '') return '';
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const c = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await cle, ENC.encode(t)));
+  const tout = new Uint8Array(12 + c.length);
+  tout.set(iv); tout.set(c, 12);
+  return 'c1.' + versB64u(tout);
+}
+/* Renvoie le texte clair, la valeur telle quelle si elle n'est pas chiffrée, ou null si la clé ne convient pas. */
+async function dechiffrer(v, cle) {
+  if (typeof v !== 'string' || !v.startsWith('c1.')) return v;
+  try {
+    const tout = depuisB64u(v.slice(3));
+    return DEC.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: tout.slice(0, 12) }, await cle, tout.slice(12)));
+  } catch (e) { return null; }
+}
+const estChiffre = (v) => typeof v === 'string' && v.startsWith('c1.');
+
+/* Bloc privé : un petit objet chiffré avec la clé personnelle. */
+async function blocPrive(objet, j) { return chiffrer(JSON.stringify(objet), clePerso(j)); }
+async function lireBlocPrive(v, j) {
+  const t = await dechiffrer(v, clePerso(j));
+  try { return t ? JSON.parse(t) : null; } catch (e) { return null; }
+}
+const prixPropre = (p) => (p === '' || p == null || !(Number(p) >= 0)) ? null : Math.round(Number(p) * 100) / 100;
+
+/* Avant l'envoi : ce qui doit partir chiffré, action par action. */
+const CHAMPS_DU_GROUPE = {
+  creer_groupe: ['nom'], renommer: ['nom'], rejoindre: ['prenom'], mon_prenom: ['prenom'],
+  ajouter: ['titre', 'precision', 'lien'], modifier: ['titre', 'precision', 'lien'], tirer: ['nom', 'mot'],
+};
+async function preparer(action, champs, k, j) {
+  const cle = cleGroupe(k);
+  for (const f of CHAMPS_DU_GROUPE[action] || []) if (f in champs) champs[f] = await chiffrer(String(champs[f] ?? '').trim(), cle);
+  if (action === 'note_ajouter') {
+    champs.note = await blocPrive({ pour: String(champs.pour).trim(), titre: String(champs.titre).trim(), prix: prixPropre(champs.prix), achete: !!champs.achete }, j);
+    delete champs.pour; delete champs.titre; delete champs.prix; delete champs.achete;
+  } else if (action === 'importer') {
+    champs.notes = await Promise.all(champs.notes.map(async n =>
+      ({ note: await blocPrive({ pour: n.pour, titre: n.titre, prix: prixPropre(n.prix), achete: !!n.achete }, j) })));
+  } else if (action === 'note_modifier') {
+    // Le bloc contient toute la note : on part de ce qu'on a, et on y change ce qui est demandé.
+    const n = (donnees && donnees.notes || []).find(x => x.id === champs.id) || {};
+    const neuf = { pour: n.pour || '', titre: n.titre || '', prix: n.prix ?? null, achete: !!n.achete };
+    if ('pour' in champs) neuf.pour = String(champs.pour).trim();
+    if ('titre' in champs) neuf.titre = String(champs.titre).trim();
+    if ('prix' in champs) neuf.prix = prixPropre(champs.prix);
+    if ('achete' in champs) neuf.achete = !!champs.achete;
+    for (const f of ['pour', 'titre', 'prix', 'achete']) delete champs[f];
+    champs.note = await blocPrive(neuf, j);
+  } else if (action === 'suivi') {
+    const e = (donnees && donnees.envies || []).find(x => x.id === champs.id) || {};
+    const neuf = { prix: e.prix ?? null, achete: !!e.achete };
+    if ('prix' in champs) neuf.prix = prixPropre(champs.prix);
+    if ('achete' in champs) neuf.achete = !!champs.achete;
+    delete champs.prix; delete champs.achete;
+    champs.suivi = await blocPrive(neuf, j);
+  }
+}
+
+/* Après « liste » : tout remettre en clair pour l'affichage. Renvoie ce qui, à moi seule,
+   est encore à protéger (notes et suivi d'avant la protection du groupe), ou lance une erreur
+   si la clé ne convient pas. */
+async function dechiffrerDonnees(d, k, j) {
+  const cle = cleGroupe(k);
+  const dg = async (v) => { const t = await dechiffrer(v, cle); if (t === null) throw new Error('cle'); return t; };
+  const aProteger = { notes: {}, suivis: {} };
+  d.nom = await dg(d.nom);
+  for (const p of d.personnes) p.prenom = await dg(p.prenom);
+  d.personnes.sort((a, b) => a.prenom.localeCompare(b.prenom, 'fr', { sensitivity: 'base' }));
+  for (const e of d.envies) {
+    for (const f of ['titre', 'precision', 'lien', 'prenom', 'res_prenom']) if (f in e) e[f] = await dg(e[f]);
+    if (e.ma_reservation) {
+      if (estChiffre(e.suivi)) {
+        const s = await lireBlocPrive(e.suivi, j) || {};
+        e.prix = s.prix ?? null; e.achete = !!s.achete;
+      } else if (e.prix != null || e.achete) {
+        aProteger.suivis[e.id] = { prix: e.prix ?? null, achete: !!e.achete };
+      }
+    }
+  }
+  for (const n of d.notes || []) {
+    if (estChiffre(n.titre)) {
+      const b = await lireBlocPrive(n.titre, j) || { pour: '?', titre: '(illisible)' };
+      n.pour = b.pour; n.titre = b.titre; n.prix = b.prix ?? null; n.achete = !!b.achete;
+    } else {
+      aProteger.notes[n.id] = { pour: n.pour, titre: n.titre, prix: n.prix ?? null, achete: !!n.achete };
+    }
+  }
+  for (const t of d.tirages || []) { t.nom = await dg(t.nom); t.mot = await dg(t.mot); t.prenom = await dg(t.prenom); }
+  for (const t of d.tirages_gestion || []) { t.nom = await dg(t.nom); t.mot = await dg(t.mot); }
+  return aProteger;
+}
+
 async function appel(action, champs = {}, lecture = false) {
+  champs = { ...champs };
+  // La clé du groupe : celle passée pour l'occasion (création, inscription), sinon celle du groupe ouvert s'il est protégé.
+  const k = '_k' in champs ? champs._k : (moi && moi.chiffre && moi.k) || null;
+  delete champs._k;
+  const j = (moi && moi.j) || '';
+  if (k) await preparer(action, champs, k, j);
   const base = { action, ...champs };
   if (moi && moi.g && !('g' in champs)) base.g = moi.g;
   if (moi && moi.m && !('m' in champs)) { base.m = moi.m; base.j = moi.j; }
@@ -432,9 +569,20 @@ async function appel(action, champs = {}, lecture = false) {
   let corps = {};
   try { corps = await rep.json(); } catch (e) {}
   if (!rep.ok) {
-    const err = new Error(corps.erreur || 'Le serveur ne répond pas');
+    let message = corps.erreur || 'Le serveur ne répond pas';
+    // Tirage impossible dans un groupe protégé : le serveur désigne les personnes, on écrit leurs prénoms.
+    if (Array.isArray(corps.bloques) && donnees) {
+      const noms = corps.bloques.map(a => (donnees.personnes.find(p => p.p === a) || {}).prenom || '?');
+      message = (noms.length > 1 ? noms.slice(0, -1).join(', ') + ' et ' + noms[noms.length - 1] + ' ne peuvent' : noms[0] + ' ne peut')
+        + ' offrir à personne : retire une exclusion';
+    }
+    const err = new Error(message);
     err.statut = rep.status;
     throw err;
+  }
+  if (k && action === 'membres') {
+    const cle = cleGroupe(k);
+    for (const m of corps.membres) { m.prenom = await dechiffrer(m.prenom, cle) ?? '?'; m.parrain = await dechiffrer(m.parrain, cle) ?? ''; }
   }
   return corps;
 }
@@ -450,7 +598,7 @@ function lienSur(url) {
 function lienInvitation() {
   const base = location.origin + location.pathname;
   const p = donnees && donnees.moi ? '&p=' + donnees.moi : '';
-  return base + '#g=' + moi.g + p;
+  return base + '#g=' + moi.g + p + (moi.chiffre && moi.k ? '&k=' + moi.k : '');
 }
 
 /* ---------- Chargement ---------- */
@@ -475,9 +623,69 @@ async function charger() {
       return;
     }
   }
+  // Protection de bout en bout.
+  if (moi.chiffre !== !!donnees.chiffre) { moi.chiffre = !!donnees.chiffre; enregistrer(); }
+  if (!donnees.chiffre && moi.admin && donnees.admin) {
+    // Groupe ancien, en clair : la gestion le protège dès qu'elle ouvre la nouvelle version.
+    if (await convertirGroupe()) return charger();
+  } else if (donnees.chiffre) {
+    if (!moi.k) return ecranCle(false);
+    let aProteger;
+    try { aProteger = await dechiffrerDonnees(donnees, moi.k, moi.j); }
+    catch (e) { return ecranCle(true); }
+    const n = Object.keys(aProteger.notes).length + Object.keys(aProteger.suivis).length;
+    if (n) {
+      // Mes notes et mon suivi d'avant la protection : je les chiffre avec ma clé personnelle.
+      try {
+        const notes = {}, suivis = {};
+        for (const [id, v] of Object.entries(aProteger.notes)) notes[id] = await blocPrive(v, moi.j);
+        for (const [id, v] of Object.entries(aProteger.suivis)) suivis[id] = await blocPrive(v, moi.j);
+        await appel('proteger_prive', { notes, suivis });
+      } catch (e) { /* on réessaiera à la prochaine ouverture */ }
+    }
+  }
   if (moi && moi.nom !== donnees.nom) { moi.nom = donnees.nom; enregistrer(); }
   if (vue !== 'moi' && vue !== 'offrir' && vue !== 'reglages' && vue !== 'animal' && vue !== 'tirage' && !donnees.personnes.some(p => p.p === vue)) vue = 'moi';
   rendre();
+}
+
+/* Protéger un groupe ancien : la gestion chiffre tout ce qu'elle voit, et le serveur remplace tout d'un coup.
+   La clé est gardée sur ce téléphone AVANT l'envoi : si la connexion coupe au mauvais moment,
+   on ne risque pas d'avoir un groupe chiffré avec une clé perdue. */
+let conversionEnCours = false;
+async function convertirGroupe() {
+  if (conversionEnCours) return false;
+  conversionEnCours = true;
+  const d = donnees;
+  try {
+    if (!moi.k) { moi.k = nouvelleCle(); enregistrer(); }
+    const cle = cleGroupe(moi.k);
+    const c = (v) => chiffrer(String(v ?? '').trim(), cle);
+    const membres = {}, envies = {}, tirages = {};
+    for (const p of d.personnes) membres[p.p] = await c(p.prenom || '?');
+    for (const e of d.envies) envies[e.id] = { titre: await c(e.titre || '?'), precision: await c(e.precision), lien: await c(e.lien) };
+    for (const t of d.tirages_gestion || []) tirages[t.id] = { nom: await c(t.nom || 'Tirage'), mot: await c(t.mot) };
+    await appel('chiffrer', { nom: await c(d.nom), membres, envies, tirages });
+    moi.chiffre = true; moi.renvoyer = true; enregistrer();
+    toast('Groupe protégé : le serveur ne peut plus rien lire');
+    return true;
+  } catch (e) {
+    if (e.statut === 409 && /déjà protégé/.test(e.message)) { moi.chiffre = true; enregistrer(); return true; }
+    toast('Protection du groupe pas encore faite : ' + e.message);
+    return false;
+  } finally { conversionEnCours = false; }
+}
+
+/* Groupe protégé, mais ce téléphone n'a pas (ou pas la bonne) clé. */
+function ecranCle(mauvaise) {
+  app.replaceChildren(el('div', { class: 'page' },
+    el('div', { class: 'vide' }, el('div', { class: 'grand' }, '🔒'),
+      el('p', {}, mauvaise
+        ? 'La clé enregistrée sur ce téléphone ne correspond pas au groupe' + (moi.nom ? ' « ' + moi.nom + ' »' : '') + '.'
+        : 'Le groupe' + (moi.nom ? ' « ' + moi.nom + ' »' : '') + ' est maintenant protégé : plus personne, pas même le serveur, ne peut lire ce qu\'il contient sans sa clé.'),
+      el('p', { class: 'discret', style: 'margin-top:8px' }, 'Demande le nouveau lien d\'invitation à la personne qui gère le groupe, puis ouvre-le ou colle-le ici. Tu retrouveras ta liste telle quelle, sans te réinscrire.')),
+    formulaireColler(),
+    etat.groupes.length > 1 ? el('button', { class: 'btn lien retour', onclick: ecranGroupes }, '← Mes groupes') : null));
 }
 
 /* ---------- Écrans hors groupe ---------- */
@@ -519,9 +727,14 @@ function formulaireColler() {
     if (h.get('s')) return restaurer(h.get('s'));
     const g = h.get('g');
     if (g && /^[0-9a-f]{18}$/.test(g)) {
+      const k = RE_CLE.test(h.get('k') || '') ? h.get('k') : '';
       const i = etat.groupes.findIndex(x => x.g === g);
-      if (i >= 0) { toast('Tu fais déjà partie de ce groupe'); return choisirGroupe(i); }
-      return ecranRejoindre(g, (h.get('p') || '').replace(/[^0-9a-f]/g, '').slice(0, 10));
+      if (i >= 0) {
+        if (k && etat.groupes[i].k !== k) { etat.groupes[i].k = k; enregistrer(); toast('Clé du groupe enregistrée'); }
+        else toast('Tu fais déjà partie de ce groupe');
+        return choisirGroupe(i);
+      }
+      return ecranRejoindre(g, (h.get('p') || '').replace(/[^0-9a-f]/g, '').slice(0, 10), k);
     }
     toast('Ce n\'est pas un lien de La Casquette');
   }},
@@ -543,23 +756,25 @@ function memoireSeparee() {
 
 function lienSecours() {
   return location.origin + location.pathname + '#s=' +
-    etat.groupes.map(x => [x.m, x.j].concat(x.admin ? [x.admin] : []).join('.')).join('~');
+    etat.groupes.map(x => [x.m, x.j, x.admin || ''].concat(x.k ? [x.k] : []).join('.').replace(/\.$/, '')).join('~');
 }
 
 async function restaurer(code) {
   const morceaux = String(code).split('~').map(t => t.split('.'));
-  const valide = ([m, j, admin]) => /^[0-9a-f]{12}$/.test(m || '') && /^[0-9a-f]{32}$/.test(j || '') && (!admin || /^[0-9a-f]{32}$/.test(admin));
+  const valide = ([m, j, admin, k]) => /^[0-9a-f]{12}$/.test(m || '') && /^[0-9a-f]{32}$/.test(j || '') && (!admin || /^[0-9a-f]{32}$/.test(admin)) && (!k || RE_CLE.test(k));
   if (!morceaux.length || !morceaux.every(valide)) {
     toast('Ce lien de secours est incomplet');
     if (!moi) ecranAccueil();
     return;
   }
   let retrouves = 0, perdus = 0, dernier = null;
-  for (const [m, j, admin] of morceaux) {
+  for (const [m, j, admin, k] of morceaux) {
     try {
-      const r = await appel('retrouver', { m, j, g: undefined });
+      const r = await appel('retrouver', { m, j, g: undefined, _k: null });
       const x = etat.groupes.find(y => y.m === m) || { m, j };
-      x.g = r.g; x.j = j; x.nom = r.nom;
+      x.g = r.g; x.j = j; x.chiffre = !!r.chiffre;
+      if (k) x.k = k;
+      x.nom = r.chiffre ? (x.k ? await dechiffrer(r.nom, cleGroupe(x.k)) || '' : '') : r.nom;
       if (admin) x.admin = admin;
       garder(x); dernier = x; retrouves++;
     } catch (e) {
@@ -586,7 +801,8 @@ function modeEmploi() {
       ligne('🎁', 'Tes envies', 'note ce qui te ferait plaisir, au détail près, et retire-le quand tu l\'as reçu.'),
       ligne('🤫', 'Les envies des autres', 'réserve ce que tu offres. Personne ne voit ce qui est réservé sur sa propre liste.'),
       ligne('🛍️', 'À offrir', 'tes réservations et tes idées pour qui tu veux, avec prix, achats et budget, rien que pour toi.'),
-      ligne('🎩', 'Le tirage au sort', 'la casquette désigne à qui chacun offre, façon Secret Santa, et tu découvres aussitôt sa liste.')),
+      ligne('🎩', 'Le tirage au sort', 'la casquette désigne à qui chacun offre, façon Secret Santa, et tu découvres aussitôt sa liste.'),
+      ligne('🔒', 'Protégé', 'tout est chiffré sur ton téléphone. Le serveur garde tes listes sans pouvoir les lire.')),
     el('p', { class: 'discret', style: 'margin:-8px 0 20px' }, 'Un groupe par famille ou bande d\'amis, et un animal pour chacun.'));
 }
 
@@ -599,11 +815,12 @@ function ecranCreer() {
     if (!prenom.value.trim()) return toast('Il manque ton prénom');
     btn.disabled = true;
     try {
-      const champs = { nom: nom.value };
+      const k = nouvelleCle();
+      const champs = { nom: nom.value, chiffre: 1, _k: k };
       if (cleGestion()) champs.cle_existante = cleGestion();
       const c = await appel('creer_groupe', { ...champs, g: undefined, m: undefined });
-      const r = await appel('rejoindre', { g: c.g, prenom: prenom.value, m: undefined });
-      garder({ g: c.g, m: r.m, j: r.j, admin: c.admin, nom: nom.value.trim() });
+      const r = await appel('rejoindre', { g: c.g, prenom: prenom.value, m: undefined, _k: k });
+      garder({ g: c.g, m: r.m, j: r.j, admin: c.admin, nom: nom.value.trim(), k, chiffre: true });
       donnees = null; vue = 'animal';
       await charger();
       toast('Groupe créé. Invite les autres depuis ⚙︎');
@@ -625,9 +842,21 @@ function ecranCreer() {
   prenom.focus();
 }
 
-async function ecranRejoindre(g, parrain) {
-  let nom = '';
-  try { nom = (await appel('apercu', { g, m: undefined }, true)).nom; }
+async function ecranRejoindre(g, parrain, k) {
+  let nom = '', chiffre = false;
+  try {
+    const a = await appel('apercu', { g, m: undefined, _k: null }, true);
+    chiffre = !!a.chiffre;
+    if (chiffre) {
+      nom = k ? await dechiffrer(a.nom, cleGroupe(k)) : null;
+      if (nom === null) {
+        app.replaceChildren(el('div', { class: 'page' }, el('div', { class: 'vide' },
+          el('div', { class: 'grand' }, '🔒'),
+          'Ce lien est incomplet : il lui manque la clé du groupe. Demande le lien d\'invitation complet à la personne qui t\'a invitée.')));
+        return;
+      }
+    } else nom = a.nom;
+  }
   catch (e) {
     if (e.statut === 404) {
       app.replaceChildren(el('div', { class: 'page' }, el('div', { class: 'vide' },
@@ -645,8 +874,8 @@ async function ecranRejoindre(g, parrain) {
     if (!prenom.value.trim()) return toast('Il manque ton prénom');
     btn.disabled = true;
     try {
-      const r = await appel('rejoindre', { g, prenom: prenom.value, parrain: parrain || '', m: undefined });
-      garder({ g, m: r.m, j: r.j, nom });
+      const r = await appel('rejoindre', { g, prenom: prenom.value, parrain: parrain || '', m: undefined, _k: chiffre ? k : null });
+      garder(chiffre ? { g, m: r.m, j: r.j, nom, k, chiffre: true } : { g, m: r.m, j: r.j, nom });
       history.replaceState(null, '', location.pathname + location.search);
       donnees = null; vue = 'animal';
       await charger();
@@ -748,7 +977,16 @@ function rendre() {
         retirees.length === 1 ? '⚠︎ Une envie que tu avais réservée a été retirée. Voir' : '⚠︎ ' + retirees.length + ' envies que tu avais réservées ont été retirées. Voir')
     : null;
 
-  app.replaceChildren(entete, el('main', { class: 'page' }, bandeau, contenu));
+  // Juste après la protection du groupe : les autres n'ont pas encore la clé, et le lien de secours a changé.
+  const protege = moi.renvoyer ? el('div', { class: 'principe', style: 'margin-top:14px' },
+    el('strong', {}, '🔒 Groupe protégé. '),
+    'Le serveur ne peut plus rien lire. ' + (autres.length ? 'Renvoie le lien d\'invitation aux autres : leur ancien lien n\'a pas la clé, mais ils retrouveront tout sans se réinscrire. ' : '')
+      + 'Recopie aussi ton lien de secours (⚙︎) : l\'ancien n\'a pas la clé.',
+    el('div', { class: 'rangee', style: 'margin-top:10px' },
+      autres.length ? el('button', { class: 'btn', onclick: inviter }, 'Partager le lien') : null,
+      el('button', { class: 'btn second', onclick: () => { moi.renvoyer = false; enregistrer(); rendre(); } }, 'C\'est fait'))) : null;
+
+  app.replaceChildren(entete, el('main', { class: 'page' }, protege, bandeau, contenu));
 }
 
 /* Ma liste */
@@ -1148,7 +1386,7 @@ function cartesTirage() {
     return el('div', { class: 'tirage vu occ-' + code },
       el('div', { class: 'tirage-tete' }, occ.emoji + ' ' + t.nom),
       p ? el('div', { class: 'tirage-qui' }, pastille(p.animal, p.prenom, 46), el('span', {}, occ.phrase + ' ', el('strong', {}, p.prenom)))
-        : el('div', { class: 'tirage-qui' }, el('span', {}, t.prenom + ', à qui tu devais offrir, a quitté le groupe.')),
+        : el('div', { class: 'tirage-qui' }, el('span', {}, (t.prenom ? t.prenom + ', à qui tu devais offrir,' : 'La personne à qui tu devais offrir') + ' a quitté le groupe.')),
       p ? el('p', { class: 'tirage-fin' }, occ.fin) : null,
       t.mot ? el('p', { class: 'tirage-mot' }, '« ' + t.mot + ' »') : null,
       p ? el('button', { class: 'btn second', onclick: () => { vue = p.p; rendre(); window.scrollTo(0, 0); } }, 'Voir les envies de ' + p.prenom) : null);
@@ -1391,12 +1629,14 @@ function demarrer() {
   if (h.get('s')) return restaurer(h.get('s'));
   const g = h.get('g');
   if (g && /^[0-9a-f]{18}$/.test(g)) {
+    const k = RE_CLE.test(h.get('k') || '') ? h.get('k') : '';
     const i = etat.groupes.findIndex(x => x.g === g);
     if (i >= 0) {
+      if (k && etat.groupes[i].k !== k) { etat.groupes[i].k = k; enregistrer(); }
       history.replaceState(null, '', location.pathname + location.search);
       return choisirGroupe(i);
     }
-    return ecranRejoindre(g, (h.get('p') || '').replace(/[^0-9a-f]/g, '').slice(0, 10));
+    return ecranRejoindre(g, (h.get('p') || '').replace(/[^0-9a-f]/g, '').slice(0, 10), k);
   }
   if (moi && moi.m) return charger();
   ecranAccueil();

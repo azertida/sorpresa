@@ -21,7 +21,15 @@
  *  - TIRAGE AU SORT : la personne qui gère le groupe le lance (participants, exclusions à sens unique) ;
  *    le serveur tire au sort lui-même et ne montre à chacun que la personne à qui il offre —
  *    personne, gestionnaire comprise, ne voit l'ensemble des paires ;
- *  - aucune adresse IP ni autre trace n'est enregistrée par ce script.
+ *  - aucune adresse IP ni autre trace n'est enregistrée par ce script ;
+ *  - CHIFFREMENT DE BOUT EN BOUT (décembre 2026, après l'intrusion chez l'hébergeur) :
+ *    dans un groupe « chiffré », le serveur ne reçoit plus que des contenus chiffrés par les
+ *    téléphones (« c1.… ») : nom du groupe, prénoms, envies, tirages, notes privées et suivi
+ *    des réservations. La clé du groupe voyage dans le lien, après le #, que le navigateur
+ *    n'envoie jamais ; les notes et le suivi sont chiffrés avec une clé tirée du jeton du
+ *    téléphone. Le serveur garde la charpente (identifiants, qui possède et qui réserve quoi,
+ *    dates, animaux) et applique les mêmes règles, sans rien pouvoir lire.
+ *    Un groupe ancien (en clair) se convertit par l'action « chiffrer », depuis la gestion.
  *
  * Emplacement : www/sorpresa/api.php — les données vivent hors du site,
  * dans ~/sorpresa-data/sorpresa.sqlite (créé automatiquement).
@@ -77,9 +85,43 @@ function repondre($donnees, int $code = 200): void {
     exit;
 }
 
-function erreur(string $message, int $code = 400): void {
-    repondre(['erreur' => $message], $code);
+function erreur(string $message, int $code = 400, array $plus = []): void {
+    repondre(['erreur' => $message] + $plus, $code);
 }
+
+/* ---------- Contenus chiffrés ---------- */
+
+/* Taille maximale d'un contenu chiffré dont le texte clair fait au plus $max caractères :
+   4 octets par caractère au pire (UTF-8), 12 d'IV, 16 d'étiquette, le tout en base64url, plus « c1. ». */
+function plafond_chiffre(int $max): int {
+    return 3 + (int)ceil((12 + 16 + 4 * $max) * 4 / 3);
+}
+
+function est_chiffre_valeur($v): bool {
+    return is_string($v) && preg_match('/^c1\.[A-Za-z0-9_-]{38,}$/', $v) === 1;
+}
+
+/* Un champ de contenu : chiffré si le groupe l'est, sinon nettoyé comme avant.
+   $manque : message d'erreur si le champ est obligatoire. */
+function contenu(bool $chiffre, $valeur, int $max, ?string $manque = null): string {
+    if (!$chiffre) {
+        $t = texte($valeur, $max);
+        if ($manque !== null && $t === '') erreur($manque);
+        return $t;
+    }
+    $v = (string)($valeur ?? '');
+    if ($v === '') {
+        if ($manque !== null) erreur($manque);
+        return '';
+    }
+    if (!est_chiffre_valeur($v) || strlen($v) > plafond_chiffre($max)) {
+        erreur('Ce groupe est protégé : ferme La Casquette et rouvre-la pour la mettre à jour', 409);
+    }
+    return $v;
+}
+
+/* Bloc privé chiffré (note complète, ou prix et « acheté » d'une réservation). */
+const MAX_BLOC_PRIVE = 400;
 
 function aleatoire(int $octets): string {
     return bin2hex(random_bytes($octets));
@@ -199,6 +241,7 @@ function base(): PDO {
     $db->exec('PRAGMA journal_mode = WAL');
     $db->exec('PRAGMA busy_timeout = 3000');
     $db->exec('PRAGMA foreign_keys = ON');
+    $db->exec('PRAGMA secure_delete = ON');   // ce qui est effacé ou remplacé est écrasé dans le fichier
     $db->exec('
         CREATE TABLE IF NOT EXISTS groupes (
             code        TEXT PRIMARY KEY,            -- identifiant interne, ne change jamais
@@ -261,6 +304,11 @@ function base(): PDO {
     if (!in_array('res_achete', $cols, true)) $db->exec('ALTER TABLE envies ADD COLUMN res_achete INTEGER NOT NULL DEFAULT 0');
     $cm = array_column($db->query('PRAGMA table_info(membres)')->fetchAll(), 'name');
     if (!in_array('animal', $cm, true)) $db->exec('ALTER TABLE membres ADD COLUMN animal TEXT NOT NULL DEFAULT \'\'');
+    // Chiffrement de bout en bout (décembre 2026).
+    $cg = array_column($db->query('PRAGMA table_info(groupes)')->fetchAll(), 'name');
+    if (!in_array('chiffre', $cg, true)) $db->exec('ALTER TABLE groupes ADD COLUMN chiffre INTEGER NOT NULL DEFAULT 0');
+    $cols = array_column($db->query('PRAGMA table_info(envies)')->fetchAll(), 'name');
+    if (!in_array('res_suivi', $cols, true)) $db->exec('ALTER TABLE envies ADD COLUMN res_suivi TEXT NOT NULL DEFAULT \'\'');
     return $db;
 }
 
@@ -309,7 +357,7 @@ function effacer_membre(PDO $db, string $groupe, string $id): void {
     $st->execute([$groupe, $id]);
     foreach ($st->fetchAll() as $e) retirer_envie($db, $e, $e['prenom']);
     $db->prepare('DELETE FROM envies WHERE groupe = ? AND res_membre = ? AND retiree <> \'\'')->execute([$groupe, $id]);
-    $db->prepare('UPDATE envies SET res_membre = \'\', res_date = \'\', res_prix = NULL, res_achete = 0 WHERE groupe = ? AND res_membre = ?')->execute([$groupe, $id]);
+    $db->prepare('UPDATE envies SET res_membre = \'\', res_date = \'\', res_prix = NULL, res_achete = 0, res_suivi = \'\' WHERE groupe = ? AND res_membre = ?')->execute([$groupe, $id]);
     $db->prepare('DELETE FROM notes WHERE groupe = ? AND membre = ?')->execute([$groupe, $id]);
     // Tirages : on retire ce qu'elle devait offrir ; qui devait lui offrir verra qu'elle a quitté le groupe.
     $db->prepare('DELETE FROM paires WHERE donneur = ? AND tirage IN (SELECT id FROM tirages WHERE groupe = ?)')->execute([$id, $groupe]);
@@ -356,35 +404,37 @@ try {
         $interne = aleatoire(9);
         $lien = aleatoire(9);
         $admin = aleatoire(16);
-        $db->prepare('INSERT INTO groupes (code, lien, admin_hash, nom) VALUES (?, ?, ?, ?)')
-           ->execute([$interne, $lien, empreinte($admin), texte($entree['nom'] ?? '', MAX_NOM_GROUPE)]);
+        $chiffre = !empty($entree['chiffre']);
+        $db->prepare('INSERT INTO groupes (code, lien, admin_hash, nom, chiffre) VALUES (?, ?, ?, ?, ?)')
+           ->execute([$interne, $lien, empreinte($admin), contenu($chiffre, $entree['nom'] ?? '', MAX_NOM_GROUPE), $chiffre ? 1 : 0]);
         repondre(['g' => $lien, 'admin' => $admin]);
     }
 
     /* ----- Retrouver son groupe après un changement de lien : la place de membre suffit ----- */
     if ($action === 'retrouver' && $methode === 'POST') {
-        $st = $db->prepare('SELECT m.jeton_hash, g.lien, g.nom FROM membres m JOIN groupes g ON g.code = m.groupe WHERE m.id = ?');
+        $st = $db->prepare('SELECT m.jeton_hash, g.lien, g.nom, g.chiffre FROM membres m JOIN groupes g ON g.code = m.groupe WHERE m.id = ?');
         $st->execute([(string)($entree['m'] ?? '')]);
         $r = $st->fetch();
         if (!$r || !jeton_ok($r['jeton_hash'], $entree['j'] ?? '')) erreur('Membre inconnu', 403);
-        repondre(['g' => $r['lien'], 'nom' => $r['nom']]);
+        repondre(['g' => $r['lien'], 'nom' => $r['nom'], 'chiffre' => (int)$r['chiffre'] === 1]);
     }
 
     if (!is_string($code) || !preg_match('/^[0-9a-f]{18}$/', $code)) erreur('Code de groupe manquant', 400);
     $grp = groupe($db, $code);
     $code = $grp['code'];   // à partir d'ici : l'identifiant interne
+    $chiffre = (int)$grp['chiffre'] === 1;
     $cle_admin = $source['admin'] ?? '';
 
     if ($action !== 'liste' && $action !== 'apercu' && $methode !== 'POST') erreur('POST attendu', 405);
 
     /* ----- Avant d'entrer : le nom du groupe, pour l'écran d'accueil ----- */
     if ($action === 'apercu') {
-        repondre(['nom' => $grp['nom']]);
+        repondre(['nom' => $grp['nom'], 'chiffre' => $chiffre]);
     }
 
     /* ----- Entrer dans le groupe : il suffit du lien et d'un prénom ----- */
     if ($action === 'rejoindre') {
-        $prenom = prenom_valide($entree['prenom'] ?? '');
+        $prenom = contenu($chiffre, $entree['prenom'] ?? '', MAX_PRENOM, 'Prénom manquant');
         $st = $db->prepare('SELECT COUNT(*) FROM membres WHERE groupe = ?');
         $st->execute([$code]);
         if ((int)$st->fetchColumn() >= MAX_MEMBRES_PAR_GROUPE) erreur('Ce groupe est complet');
@@ -433,7 +483,8 @@ try {
                     $envies[] = ['id' => $e['id'], 'p' => alias($code, $e['membre']), 'prenom' => $prenoms[$e['membre']] ?? $e['prenom'],
                                  'titre' => $e['titre'], 'precision' => $e['precision'], 'lien' => $e['lien'],
                                  'retiree' => $e['retiree'], 'ma_reservation' => true,
-                                 'prix' => $e['res_prix'] !== null ? (float)$e['res_prix'] : null, 'achete' => (int)$e['res_achete'] === 1];
+                                 'prix' => $e['res_prix'] !== null ? (float)$e['res_prix'] : null, 'achete' => (int)$e['res_achete'] === 1,
+                                 'suivi' => $e['res_suivi']];
                     continue;
                 }
                 $sortie = ['id' => $e['id'], 'p' => alias($code, $e['membre']), 'titre' => $e['titre'],
@@ -447,6 +498,7 @@ try {
                     if ($ma_res) {
                         $sortie['prix'] = $e['res_prix'] !== null ? (float)$e['res_prix'] : null;
                         $sortie['achete'] = (int)$e['res_achete'] === 1;
+                        $sortie['suivi'] = $e['res_suivi'];   // groupe chiffré : prix et « acheté », chiffrés pour moi seule
                     }
                 }
                 $envies[] = $sortie;
@@ -465,23 +517,22 @@ try {
                 return ['id' => $t['id'], 'nom' => $t['nom'], 'mot' => $t['mot'], 'cree' => $t['cree'],
                         'p' => $t['receveur'] !== '' ? alias($code, $t['receveur']) : '', 'prenom' => $t['prenom']];
             }, $st->fetchAll());
-            $rep = ['nom' => $grp['nom'], 'moi' => alias($code, $moi['id']), 'personnes' => $personnes, 'envies' => $envies, 'notes' => $notes, 'tirages' => $tirages];
+            $rep = ['chiffre' => $chiffre, 'nom' => $grp['nom'], 'moi' => alias($code, $moi['id']), 'personnes' => $personnes, 'envies' => $envies, 'notes' => $notes, 'tirages' => $tirages];
             if (est_admin($grp, $cle_admin)) {
                 $rep['admin'] = true;
                 // La gestion voit les tirages et leur nombre de participants, jamais les paires.
-                $st = $db->prepare('SELECT t.id, t.nom, t.cree, COUNT(p.donneur) AS nb FROM tirages t LEFT JOIN paires p ON p.tirage = t.id
+                $st = $db->prepare('SELECT t.id, t.nom, t.mot, t.cree, COUNT(p.donneur) AS nb FROM tirages t LEFT JOIN paires p ON p.tirage = t.id
                                     WHERE t.groupe = ? GROUP BY t.id ORDER BY t.cree DESC, t.rowid DESC');
                 $st->execute([$code]);
-                $rep['tirages_gestion'] = array_map(fn($t) => ['id' => $t['id'], 'nom' => $t['nom'], 'cree' => $t['cree'], 'nb' => (int)$t['nb']], $st->fetchAll());
+                $rep['tirages_gestion'] = array_map(fn($t) => ['id' => $t['id'], 'nom' => $t['nom'], 'mot' => $t['mot'], 'cree' => $t['cree'], 'nb' => (int)$t['nb']], $st->fetchAll());
             }
             repondre($rep);
 
         /* ----- Ajouter une envie à sa liste ----- */
         case 'ajouter':
-            $titre = texte($entree['titre'] ?? '', MAX_TITRE);
-            if ($titre === '') erreur('Il manque le titre');
-            $precision = texte($entree['precision'] ?? '', MAX_PRECISION);
-            $lien = lien_valide($entree['lien'] ?? '');
+            $titre = contenu($chiffre, $entree['titre'] ?? '', MAX_TITRE, 'Il manque le titre');
+            $precision = contenu($chiffre, $entree['precision'] ?? '', MAX_PRECISION);
+            $lien = $chiffre ? contenu(true, $entree['lien'] ?? '', MAX_LIEN) : lien_valide($entree['lien'] ?? '');
             $st = $db->prepare('SELECT COUNT(*) FROM envies WHERE groupe = ? AND membre = ? AND retiree = \'\'');
             $st->execute([$code, $moi['id']]);
             if ((int)$st->fetchColumn() >= MAX_ENVIES_PAR_PERSONNE) erreur('Ta liste est déjà bien longue');
@@ -494,10 +545,9 @@ try {
         case 'modifier':
             $e = envie($db, $code, $entree['id'] ?? '');
             if ($e['membre'] !== $moi['id'] || $e['retiree'] !== '') erreur('Ce n\'est pas ton envie', 403);
-            $titre = texte($entree['titre'] ?? '', MAX_TITRE);
-            if ($titre === '') erreur('Il manque le titre');
-            $precision = texte($entree['precision'] ?? '', MAX_PRECISION);
-            $lien = lien_valide($entree['lien'] ?? '');
+            $titre = contenu($chiffre, $entree['titre'] ?? '', MAX_TITRE, 'Il manque le titre');
+            $precision = contenu($chiffre, $entree['precision'] ?? '', MAX_PRECISION);
+            $lien = $chiffre ? contenu(true, $entree['lien'] ?? '', MAX_LIEN) : lien_valide($entree['lien'] ?? '');
             if ($titre !== $e['titre'] || $precision !== $e['precision'] || $lien !== $e['lien']) {
                 $db->prepare('UPDATE envies SET titre = ?, precision = ?, lien = ?, modifiee = ? WHERE id = ?')
                    ->execute([$titre, $precision, $lien, maintenant(), $e['id']]);
@@ -529,7 +579,7 @@ try {
             if ($e['retiree'] !== '') {
                 $db->prepare('DELETE FROM envies WHERE id = ?')->execute([$e['id']]);
             } else {
-                $db->prepare('UPDATE envies SET res_membre = \'\', res_date = \'\', res_prix = NULL, res_achete = 0 WHERE id = ?')->execute([$e['id']]);
+                $db->prepare('UPDATE envies SET res_membre = \'\', res_date = \'\', res_prix = NULL, res_achete = 0, res_suivi = \'\' WHERE id = ?')->execute([$e['id']]);
             }
             repondre(['ok' => true]);
 
@@ -544,6 +594,12 @@ try {
         case 'suivi':
             $e = envie($db, $code, $entree['id'] ?? '');
             if ($e['res_membre'] !== $moi['id']) erreur('Ce n\'est pas ta réservation', 403);
+            if ($chiffre) {
+                // Groupe chiffré : un seul bloc, chiffré avec la clé personnelle ; les anciennes colonnes se vident.
+                $bloc = contenu(true, $entree['suivi'] ?? '', MAX_BLOC_PRIVE);
+                $db->prepare('UPDATE envies SET res_suivi = ?, res_prix = NULL, res_achete = 0 WHERE id = ?')->execute([$bloc, $e['id']]);
+                repondre(['ok' => true]);
+            }
             $champs = []; $valeurs = [];
             if (array_key_exists('prix', $entree))   { $champs[] = 'res_prix = ?';   $valeurs[] = prix_valide($entree['prix']); }
             if (array_key_exists('achete', $entree)) { $champs[] = 'res_achete = ?'; $valeurs[] = !empty($entree['achete']) ? 1 : 0; }
@@ -564,6 +620,11 @@ try {
             $propres = [];
             foreach ($lot as $n) {
                 if (!is_array($n)) erreur('Note illisible');
+                if ($chiffre) {
+                    // Groupe chiffré : toute la note (pour qui, idée, prix, acheté) tient dans un bloc chiffré.
+                    $propres[] = ['', contenu(true, $n['note'] ?? '', MAX_BLOC_PRIVE, 'Il manque l\'idée'), null, 0];
+                    continue;
+                }
                 $pour = texte($n['pour'] ?? '', MAX_POUR);
                 $titre = texte($n['titre'] ?? '', MAX_TITRE);
                 if ($pour === '') erreur('Il manque pour qui');
@@ -583,6 +644,11 @@ try {
             $st->execute([(string)($entree['id'] ?? ''), $code, $moi['id']]);
             $n = $st->fetch();
             if (!$n) erreur('Cette note n\'existe plus', 404);
+            if ($chiffre) {
+                $bloc = contenu(true, $entree['note'] ?? '', MAX_BLOC_PRIVE, 'Il manque l\'idée');
+                $db->prepare('UPDATE notes SET pour = \'\', titre = ?, prix = NULL, achete = 0 WHERE id = ?')->execute([$bloc, $n['id']]);
+                repondre(['ok' => true]);
+            }
             $pour = array_key_exists('pour', $entree) ? texte($entree['pour'], MAX_POUR) : $n['pour'];
             $titre = array_key_exists('titre', $entree) ? texte($entree['titre'], MAX_TITRE) : $n['titre'];
             if ($pour === '' || $titre === '') erreur('Il manque l\'idée ou pour qui');
@@ -604,7 +670,7 @@ try {
 
         /* ----- Changer son prénom ----- */
         case 'mon_prenom':
-            $p = prenom_valide($entree['prenom'] ?? '');
+            $p = contenu($chiffre, $entree['prenom'] ?? '', MAX_PRENOM, 'Prénom manquant');
             $db->prepare('UPDATE membres SET prenom = ? WHERE id = ?')->execute([$p, $moi['id']]);
             $db->prepare('UPDATE envies SET prenom = ? WHERE membre = ? AND retiree = \'\'')->execute([$p, $moi['id']]);
             repondre(['ok' => true]);
@@ -645,9 +711,8 @@ try {
         /* ----- Gestion : lancer un tirage au sort ----- */
         case 'tirer':
             if (!est_admin($grp, $cle_admin)) erreur('Réservé à la personne qui gère le groupe', 403);
-            $nom = texte($entree['nom'] ?? '', MAX_NOM_TIRAGE);
-            if ($nom === '') erreur('Donne un nom au tirage (par exemple « Noël 2026 »)');
-            $mot = texte($entree['mot'] ?? '', MAX_MOT_TIRAGE);
+            $nom = contenu($chiffre, $entree['nom'] ?? '', MAX_NOM_TIRAGE, 'Donne un nom au tirage (par exemple « Noël 2026 »)');
+            $mot = contenu($chiffre, $entree['mot'] ?? '', MAX_MOT_TIRAGE);
             $st = $db->prepare('SELECT COUNT(*) FROM tirages WHERE groupe = ?');
             $st->execute([$code]);
             if ((int)$st->fetchColumn() >= MAX_TIRAGES_PAR_GROUPE) erreur('Ce groupe a déjà beaucoup de tirages : annule les anciens');
@@ -670,7 +735,11 @@ try {
                 foreach ((array)($exclusions[array_search($g, $par_alias, true)] ?? []) as $a) if (isset($par_alias[$a])) $ex[$par_alias[$a]] = true;
                 $autorises[$g] = array_values(array_filter($noms, fn($r) => $r !== $g && !isset($ex[$r])));
             }
-            $bloques = array_values(array_map(fn($g) => $prenom_de[$g], array_filter($noms, fn($g) => !$autorises[$g])));
+            $bloques_ids = array_values(array_filter($noms, fn($g) => !$autorises[$g]));
+            // Groupe chiffré : le serveur ne lit pas les prénoms ; il désigne les personnes, l'appli écrit la phrase.
+            if ($bloques_ids && $chiffre) erreur('Une personne ne peut offrir à personne : retire une exclusion', 400,
+                                                 ['bloques' => array_map(fn($g) => alias($code, $g), $bloques_ids)]);
+            $bloques = array_map(fn($g) => $prenom_de[$g], $bloques_ids);
             if ($bloques) erreur(joli_liste($bloques) . (count($bloques) > 1 ? ' ne peuvent offrir à personne' : ' ne peut offrir à personne') . ' : retire une exclusion');
             $r = tirer($noms, $autorises);
             if ($r === null) erreur('Avec ces exclusions, aucun tirage n\'est possible : retire une exclusion et réessaie');
@@ -698,7 +767,86 @@ try {
         /* ----- Gestion : renommer le groupe ----- */
         case 'renommer':
             if (!est_admin($grp, $cle_admin)) erreur('Réservé à la personne qui gère le groupe', 403);
-            $db->prepare('UPDATE groupes SET nom = ? WHERE code = ?')->execute([texte($entree['nom'] ?? '', MAX_NOM_GROUPE), $code]);
+            $db->prepare('UPDATE groupes SET nom = ? WHERE code = ?')->execute([contenu($chiffre, $entree['nom'] ?? '', MAX_NOM_GROUPE), $code]);
+            repondre(['ok' => true]);
+
+        /* ----- Gestion : protéger un groupe ancien (conversion en une fois) -----
+           Le téléphone de la gestion a chiffré tout ce qu'il voit : nom du groupe, prénoms,
+           envies (titre, précision, lien), noms et mots des tirages. On remplace tout d'un coup. */
+        case 'chiffrer':
+            if (!est_admin($grp, $cle_admin)) erreur('Réservé à la personne qui gère le groupe', 403);
+            if ($chiffre) erreur('Ce groupe est déjà protégé', 409);
+            $nom = contenu(true, $entree['nom'] ?? '', MAX_NOM_GROUPE);
+            $prenoms = is_array($entree['membres'] ?? null) ? $entree['membres'] : [];
+            $envies_c = is_array($entree['envies'] ?? null) ? $entree['envies'] : [];
+            $tirages_c = is_array($entree['tirages'] ?? null) ? $entree['tirages'] : [];
+
+            $db->beginTransaction();
+            // Les prénoms : un pour chaque membre, sans exception.
+            $st = $db->prepare('SELECT id FROM membres WHERE groupe = ?');
+            $st->execute([$code]);
+            $nouveau_prenom = [];
+            foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $mid) {
+                $a = alias($code, $mid);
+                if (!isset($prenoms[$a])) { $db->rollBack(); erreur('Il manque un prénom : actualise et réessaie', 409); }
+                $nouveau_prenom[$mid] = contenu(true, $prenoms[$a], MAX_PRENOM, 'Prénom manquant');
+            }
+            $maj = $db->prepare('UPDATE membres SET prenom = ? WHERE id = ?');
+            foreach ($nouveau_prenom as $mid => $p) $maj->execute([$p, $mid]);
+
+            // Les envies : toutes celles encore sur une liste ; une envie déjà retirée que la gestion
+            // ne voit pas (réservée par quelqu'un d'autre) est simplement effacée.
+            $st = $db->prepare('SELECT id, membre, retiree FROM envies WHERE groupe = ?');
+            $st->execute([$code]);
+            $maj = $db->prepare('UPDATE envies SET titre = ?, precision = ?, lien = ?, prenom = ? WHERE id = ?');
+            $eff = $db->prepare('DELETE FROM envies WHERE id = ?');
+            foreach ($st->fetchAll() as $e) {
+                $c = $envies_c[$e['id']] ?? null;
+                if (!is_array($c)) {
+                    if ($e['retiree'] !== '') { $eff->execute([$e['id']]); continue; }
+                    $db->rollBack(); erreur('Il manque une envie : actualise et réessaie', 409);
+                }
+                $maj->execute([contenu(true, $c['titre'] ?? '', MAX_TITRE, 'Il manque le titre'),
+                               contenu(true, $c['precision'] ?? '', MAX_PRECISION),
+                               contenu(true, $c['lien'] ?? '', MAX_LIEN),
+                               $nouveau_prenom[$e['membre']] ?? '', $e['id']]);
+            }
+
+            // Les tirages : nom et mot ; dans les paires, le prénom de qui reçoit (vide s'il est parti).
+            $st = $db->prepare('SELECT id FROM tirages WHERE groupe = ?');
+            $st->execute([$code]);
+            $maj = $db->prepare('UPDATE tirages SET nom = ?, mot = ? WHERE id = ?');
+            foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $tid) {
+                $c = $tirages_c[$tid] ?? null;
+                if (!is_array($c)) { $db->rollBack(); erreur('Il manque un tirage : actualise et réessaie', 409); }
+                $maj->execute([contenu(true, $c['nom'] ?? '', MAX_NOM_TIRAGE, 'Il manque le nom du tirage'),
+                               contenu(true, $c['mot'] ?? '', MAX_MOT_TIRAGE), $tid]);
+            }
+            $st = $db->prepare('SELECT p.tirage, p.donneur, p.receveur FROM paires p JOIN tirages t ON t.id = p.tirage WHERE t.groupe = ?');
+            $st->execute([$code]);
+            $maj = $db->prepare('UPDATE paires SET prenom = ? WHERE tirage = ? AND donneur = ?');
+            foreach ($st->fetchAll() as $p) $maj->execute([$nouveau_prenom[$p['receveur']] ?? '', $p['tirage'], $p['donneur']]);
+
+            $db->prepare('UPDATE groupes SET nom = ?, chiffre = 1 WHERE code = ?')->execute([$nom, $code]);
+            $db->commit();
+            $db->exec('VACUUM');   // ne pas laisser traîner l'ancien texte dans le fichier
+            $db->exec('PRAGMA wal_checkpoint(TRUNCATE)');
+            repondre(['ok' => true]);
+
+        /* ----- Groupe chiffré : chacun protège ce qui n'appartient qu'à lui -----
+           Notes privées et suivi de ses réservations, encore en clair depuis la conversion du groupe. */
+        case 'proteger_prive':
+            if (!$chiffre) erreur('Ce groupe n\'est pas encore protégé', 409);
+            $db->beginTransaction();
+            $maj = $db->prepare('UPDATE notes SET pour = \'\', titre = ?, prix = NULL, achete = 0 WHERE id = ? AND groupe = ? AND membre = ?');
+            foreach ((array)($entree['notes'] ?? []) as $id => $bloc) {
+                $maj->execute([contenu(true, $bloc, MAX_BLOC_PRIVE, 'Note vide'), (string)$id, $code, $moi['id']]);
+            }
+            $maj = $db->prepare('UPDATE envies SET res_suivi = ?, res_prix = NULL, res_achete = 0 WHERE id = ? AND groupe = ? AND res_membre = ?');
+            foreach ((array)($entree['suivis'] ?? []) as $id => $bloc) {
+                $maj->execute([contenu(true, $bloc, MAX_BLOC_PRIVE), (string)$id, $code, $moi['id']]);
+            }
+            $db->commit();
             repondre(['ok' => true]);
 
         default:
